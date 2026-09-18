@@ -184,7 +184,7 @@ static void digital_out_ll (xbar_t *output, float value)
         .rx_length = 8
     };
 
-    picohal_send_message_now(&data, false);
+    picohal_send_message_now(&data, sys.reset_pending ? true : false);
 }
 
 static void digital_out (uint8_t port, bool on)
