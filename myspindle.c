@@ -39,6 +39,8 @@ static spindle_id_t spindle_id;
 static spindle_ptrs_t *spindle_hal = NULL;
 static spindle_data_t spindle_data = {0};
 static spindle_state_t spindle_state = {0};
+static volatile float pending_rpm;
+static volatile bool rpm_update_pending = false;
 static float saved_rpm;
 static bool toggle_state = 1;
 
@@ -52,7 +54,7 @@ static bool toggle_state = 1;
 
 static void spindleSetRPM (float rpm, bool block)
 {
- // ensure toggle is still respected if new rpm is commanded
+    // ensure toggle is still respected if new rpm is commanded
     uint16_t rpm_value = toggle_state ? (uint16_t)rpm : 0; // convert float to integer
 
     modbus_message_t data = {
@@ -79,10 +81,31 @@ static void spindleSetSpeed (spindle_ptrs_t *spindle, float rpm)
     saved_rpm = rpm;
 }
 
+static void spindleUpdateRPMTask (void *data)
+{
+    UNUSED(data);
+
+    rpm_update_pending = false; // clear before reading so a racing ISR update re-queues
+    spindleSetSpeed(NULL, pending_rpm);
+}
+
+static void ISR_CODE spindleUpdateRPM (spindle_ptrs_t *spindle, float rpm)
+{
+    UNUSED(spindle);
+
+    pending_rpm = rpm;
+    if(!rpm_update_pending) {
+        rpm_update_pending = true;
+        task_add_immediate(spindleUpdateRPMTask, NULL);
+    }
+}
+
 // Start or stop spindle
 static void spindleSetState (spindle_ptrs_t *spindle, spindle_state_t state, float rpm)
 {
     UNUSED(spindle);
+
+    pending_rpm = rpm;
 
     //Reset toggle when spindle is first turned on or turned off
     if(!spindle_state.on || !state.on)
@@ -149,6 +172,13 @@ static void onSpindleSelected (spindle_ptrs_t *spindle)
         on_spindle_selected(spindle);
 }
 
+static void spindleToggleTask (void *data)
+{
+    UNUSED(data);
+
+    spindleSetRPM(saved_rpm, false);
+}
+
 static bool keypress_preview (char c, uint_fast16_t state)
 {
     // OVERRIDES DEFAULT SPINDLE STOP BEHAVIOUR (ONLY FOR COMMANDS FROM KEYPAD)
@@ -156,10 +186,9 @@ static bool keypress_preview (char c, uint_fast16_t state)
         
         toggle_state = !toggle_state;
 
-        if (toggle_state)
-            spindleSetRPM(saved_rpm, false);
-        else
-            spindleSetRPM(0, false);
+        // update_rpm is called from the stepper ISR in laser mode so to avoid potential
+        // spin_lock crash in modbus_send_rtu() defer the send to the foreground task queue
+        task_add_immediate(spindleToggleTask, NULL);
         return true;
     }
     else
@@ -184,7 +213,7 @@ static const spindle_ptrs_t spindle = {
     .config = spindleConfig,
     .set_state = spindleSetState,
     .get_state = spindleGetState,
-    .update_rpm = spindleSetSpeed
+    .update_rpm = spindleUpdateRPM
 };
 
 static void OnReset (void)
